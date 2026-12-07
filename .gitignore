@@ -1,0 +1,30 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Reference upstream checkout & local weights/caches
+reference/
+weights/
+models/
+outputs/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.mp4
+*.mov
+*.wav
+
+# macOS / editors
+.DS_Store
+.vscode/
+.idea/
