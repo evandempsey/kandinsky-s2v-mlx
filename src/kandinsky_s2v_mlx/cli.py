@@ -85,25 +85,24 @@ def convert(
     import mlx.core as mx
 
     from .config import load_config
-    from .models.dit import load_dit_mlx
-    from .models.quant import save_quantized_dit
+    from .models.dit import FP32_KEY_PARTS
+    from .models.quant import stream_quantize_dit_safetensors
     from .weights import resolve_path
 
     cfg = load_config(config)
     mlx_dtype = mx.float16 if dtype == "float16" else mx.bfloat16
     src_path = resolve_path(cfg.paths.dit)
-    print(f"Loading & quantizing {src_path} -> {bits}-bit (convrot={convrot}, base={dtype})...")
-    dit = load_dit_mlx(
-        cfg.dit,
-        src_path,
-        piflow_enabled=cfg.piflow.enabled,
-        n_grid=cfg.piflow.n_grid,
-        dtype=mlx_dtype,
-        quant_bits=bits,
-        convrot=convrot,
-    )
+    print(f"Stream-quantizing {src_path} -> {bits}-bit (convrot={convrot}, base={dtype})...")
     out.parent.mkdir(parents=True, exist_ok=True)
-    save_quantized_dit(dit, str(out), bits=bits, group_size=64, convrot=convrot)
+    stream_quantize_dit_safetensors(
+        src_path,
+        str(out),
+        bits=bits,
+        group_size=64,
+        convrot=convrot,
+        dtype=mlx_dtype,
+        fp32_key_parts=FP32_KEY_PARTS,
+    )
     size_gib = out.stat().st_size / 1024**3
     print(f"Saved quantized checkpoint to {out} ({size_gib:.2f} GiB)")
 

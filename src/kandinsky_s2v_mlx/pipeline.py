@@ -331,8 +331,9 @@ class KandinskyS2VPipelineMLX:
             mx.eval(latent, *memory)
             timings["dit_denoise"] += time.perf_counter() - t_d0
 
-            # Unload Pro DiT before VAE decode when not keeping resident (saves ~21 GiB)
-            if dit_cfg.model_dim > 2048 and eff_dit_q != 4 and not mlx_cfg.keep_dit_resident:
+            # Free DiT before 3D VAE decode on the final chunk (or between Pro chunks when not
+            # resident) so peak unified memory equals max(DiT, VAE) rather than DiT + VAE.
+            if idx == chunks - 1 or (dit_cfg.model_dim > 2048 and not mlx_cfg.keep_dit_resident):
                 del dit
                 dit = None
             mx.clear_cache()

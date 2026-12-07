@@ -16,7 +16,12 @@ from kandinsky_s2v_mlx.kernels.metal_ops import (
     fused_qknorm_rope,
 )
 from kandinsky_s2v_mlx.models.dit import DiffusionTransformer3DS2VMLX, load_dit_mlx
-from kandinsky_s2v_mlx.models.quant import ConvRotQuantizedLinear, quantize_dit_convrot, save_quantized_dit
+from kandinsky_s2v_mlx.models.quant import (
+    ConvRotQuantizedLinear,
+    quantize_dit_convrot,
+    save_quantized_dit,
+    stream_quantize_dit_safetensors,
+)
 
 
 def _rel_l2(a: np.ndarray, b: np.ndarray) -> float:
@@ -146,6 +151,27 @@ def test_save_and_load_prequantized_dit_roundtrip(tmp_path, bits: int, convrot: 
     mx.eval(y_orig, y_reloaded)
     # Exact match in float16 (only dtype difference if original non-quant weights were fp32)
     assert _rel_l2(np.array(y_reloaded), np.array(y_orig)) < 2e-3
+
+    # Also verify streaming tensor-by-tensor converter produces identical reloaded outputs
+    from mlx.utils import tree_flatten
+
+    src_model = DiffusionTransformer3DS2VMLX(cfg)
+    src_flat = {
+        k: (v if ("time_embeddings" in k or "norm" in k) else v.astype(mx.float16))
+        for k, v in tree_flatten(src_model.parameters())
+    }
+    mx.eval(*src_flat.values())
+    src_ckpt = tmp_path / "src_dit.safetensors"
+    mx.save_safetensors(str(src_ckpt), src_flat)
+
+    stream_ckpt = tmp_path / f"stream_{bits}b_{'rot' if convrot else 'plain'}.safetensors"
+    stream_quantize_dit_safetensors(str(src_ckpt), str(stream_ckpt), bits=bits, convrot=convrot, dtype=mx.float16)
+    reloaded_stream = load_dit_mlx(cfg, str(stream_ckpt), dtype=mx.float16)
+    ref_inmem = load_dit_mlx(cfg, str(src_ckpt), dtype=mx.float16, quant_bits=bits, convrot=convrot)
+    ys = reloaded_stream.visual_transformer_blocks[0](x, txt, te, rc, rs, 8, 2, audio_kv=aud_kv, audio_mask=aud_mask)
+    yr = ref_inmem.visual_transformer_blocks[0](x, txt, te, rc, rs, 8, 2, audio_kv=aud_kv, audio_mask=aud_mask)
+    mx.eval(ys, yr)
+    assert _rel_l2(np.array(ys), np.array(yr)) < 1e-5
 
 
 if __name__ == "__main__":

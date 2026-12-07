@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import math
+import time
 
 import mlx.core as mx
 
@@ -262,6 +263,21 @@ def _get_block_sparse_kernel(head_dim: int) -> tuple[object, int, int]:
     return _KERNEL_CACHE[head_dim]
 
 
+def _eval_with_watchdog_retry(fn, *, max_retries: int = 3) -> mx.array:
+    """Evaluate a Metal chunk, retrying briefly if macOS WindowServer aborts it transiently."""
+    for attempt in range(max_retries):
+        out = fn()
+        try:
+            mx.eval(out)
+            return out
+        except RuntimeError as exc:
+            if "Impacting Interactivity" not in str(exc) or attempt == max_retries - 1:
+                raise
+            mx.clear_cache()
+            time.sleep(0.15 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
 def block_sparse_flash_attention(
     q_hnd: mx.array,
     k_hnd: mx.array,
@@ -297,14 +313,15 @@ def block_sparse_flash_attention(
             h1 = min(h0 + h_chunk, h)
             hc = h1 - h0
             meta = mx.array([n, hc, max_kb, nq_blocks], dtype=mx.uint32)
-            (o_part,) = kernel(
-                inputs=[q16[h0:h1], k16[h0:h1], v16[h0:h1], bi32[h0:h1], bc32[h0:h1], meta],
-                grid=(nq_blocks * nthreads, hc, 1),
-                threadgroup=(nthreads, 1, 1),
-                output_shapes=[(hc, n, d)],
-                output_dtypes=[mx.float16],
+            o_part = _eval_with_watchdog_retry(
+                lambda h0=h0, h1=h1, hc=hc, meta=meta: kernel(
+                    inputs=[q16[h0:h1], k16[h0:h1], v16[h0:h1], bi32[h0:h1], bc32[h0:h1], meta],
+                    grid=(nq_blocks * nthreads, hc, 1),
+                    threadgroup=(nthreads, 1, 1),
+                    output_shapes=[(hc, n, d)],
+                    output_dtypes=[mx.float16],
+                )[0]
             )
-            mx.eval(o_part)
             parts.append(o_part)
         out = mx.concatenate(parts, axis=0)
     else:
@@ -451,13 +468,15 @@ def dense_attention(
     v_bh = v.transpose(1, 0, 2)[None]
 
     eff_chunk = q_chunk_size
-    if eff_chunk <= 0 and s_q * s_k > 256_000_000:
-        eff_chunk = 4096
+    if eff_chunk <= 0 and s_q * s_k > 128_000_000:
+        # Keep each Metal SDPA dispatch ~28M Q*K pairs/head (~30-40 ms on Max, <150 ms on Base)
+        # so macOS WindowServer can preempt cleanly and never triggers Impacting Interactivity.
+        eff_chunk = max(256, min(2048, (30_000_000 // max(1, s_k) // 256) * 256))
 
     # On M1/M2 (g13/g14), software-emulated bfloat16 long-sequence SDPA can trip macOS's
     # GPU interactivity watchdog; Q/K/V are post-RMSNorm/LayerNorm (max << 65504), so
     # running the SDPA kernel in native fp16 MMA and casting back preserves full precision.
-    use_fp16_sdpa = orig_dtype == mx.bfloat16 and s_q * s_k > 256_000_000 and _is_legacy_bf16_gpu()
+    use_fp16_sdpa = orig_dtype == mx.bfloat16 and s_q * s_k > 128_000_000 and _is_legacy_bf16_gpu()
     if use_fp16_sdpa:
         q_bh = q_bh.astype(mx.float16)
         k_bh = k_bh.astype(mx.float16)
@@ -472,10 +491,11 @@ def dense_attention(
         parts = []
         for start in range(0, s_q, eff_chunk):
             end = min(start + eff_chunk, s_q)
-            o_slice = mx.fast.scaled_dot_product_attention(
-                q_bh[:, :, start:end, :], k_bh, v_bh, scale=scale
+            o_slice = _eval_with_watchdog_retry(
+                lambda start=start, end=end: mx.fast.scaled_dot_product_attention(
+                    q_bh[:, :, start:end, :], k_bh, v_bh, scale=scale
+                )
             )
-            mx.eval(o_slice)
             parts.append(o_slice)
         out = mx.concatenate(parts, axis=2)
     else:

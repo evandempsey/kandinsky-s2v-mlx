@@ -21,6 +21,7 @@ build/
 *.pt
 *.pth
 *.mp4
+!assets/*.mp4
 *.mov
 *.wav
 

@@ -228,3 +228,72 @@ def save_quantized_dit(
     }
     mx.save_safetensors(str(out_path), flat, metadata=meta)
 
+
+def stream_quantize_dit_safetensors(
+    src_path: str,
+    out_path: str,
+    *,
+    bits: int = 4,
+    group_size: int = 64,
+    convrot: bool = True,
+    rot_block_size: int = 256,
+    dtype: mx.Dtype = mx.bfloat16,
+    fp32_key_parts: tuple[str, ...] = ("time_embeddings", "norm"),
+) -> None:
+    """Stream-quantize a large DiT checkpoint (e.g. 42 GB Pro 21B) tensor-by-tensor.
+
+    Uses MLX's lazy mmap-backed ``mx.load`` so only ONE weight matrix is materialized
+    at full precision at a time, keeping peak conversion RAM close to the quantized
+    output size (~12-14 GiB for Pro 21B 4-bit instead of ~55 GiB).
+    """
+    raw = mx.load(str(src_path))
+    keys = list(raw.keys())
+    out: dict[str, mx.array] = {}
+    h32 = hadamard_matrix(rot_block_size, dtype=mx.float32) if convrot else None
+    prev_limit = mx.set_cache_limit(1024**3)
+    try:
+        for idx, k in enumerate(keys):
+            v = raw.pop(k)
+            is_fp32_key = any(p in k for p in fp32_key_parts)
+            quantizable = (
+                k.endswith(".weight")
+                and v.ndim == 2
+                and "blocks." in k
+                and "modulation" not in k
+                and not is_fp32_key
+            )
+            if quantizable:
+                out_d, in_d = int(v.shape[0]), int(v.shape[1])
+                if convrot and h32 is not None and in_d % rot_block_size == 0 and in_d % group_size == 0:
+                    w_rot = (
+                        v.astype(mx.float32).reshape(out_d, in_d // rot_block_size, rot_block_size) @ h32
+                    ).reshape(out_d, in_d).astype(dtype)
+                    wq, scales, biases = mx.quantize(w_rot, group_size=group_size, bits=bits)
+                else:
+                    wq, scales, biases = mx.quantize(v.astype(dtype), group_size=group_size, bits=bits)
+                mx.eval(wq, scales, biases)
+                prefix = k[: -len(".weight")]
+                out[k] = wq
+                out[f"{prefix}.scales"] = scales
+                out[f"{prefix}.biases"] = biases
+            else:
+                target = mx.float32 if is_fp32_key else dtype
+                t = v.astype(target) if v.dtype != target else v
+                mx.eval(t)
+                out[k] = t
+            del v
+            if (idx + 1) % 32 == 0:
+                mx.clear_cache()
+
+        meta = {
+            "format": "mlx_quantized",
+            "quant_bits": str(bits),
+            "group_size": str(group_size),
+            "convrot": "true" if convrot else "false",
+            "rot_block_size": str(rot_block_size),
+        }
+        mx.save_safetensors(str(out_path), out, metadata=meta)
+    finally:
+        mx.set_cache_limit(prev_limit)
+        mx.clear_cache()
+
