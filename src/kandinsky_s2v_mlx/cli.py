@@ -36,6 +36,9 @@ def generate(
     magcache: bool | None = None,
     height: int | None = None,
     width: int | None = None,
+    dit_path: Annotated[
+        Path | None, cyclopts.Parameter(help="Override DiT .safetensors path (e.g. pre-quantized)")
+    ] = None,
 ) -> None:
     """Generate a lip-synced full-body avatar video from a reference frame and speech track."""
     pipe = get_s2v_pipeline(config)
@@ -59,6 +62,7 @@ def generate(
         thinker_quant_bits=thinker_quant,
         magcache=magcache,
         resolution_override=res_override,
+        dit_path_override=dit_path,
     )
     t = result.timings
     dur = result.frames_thwc.shape[0] / pipe.cfg.generation.fps
@@ -75,7 +79,7 @@ def convert(
     out: Annotated[Path, cyclopts.Parameter(help="Output quantized .safetensors path")],
     bits: Annotated[int, cyclopts.Parameter(help="Quantization bits: 8 or 4")] = 4,
     convrot: Annotated[bool, cyclopts.Parameter(help="Apply Hadamard H_256 ConvRot pre-rotation")] = True,
-    dtype: Annotated[str, cyclopts.Parameter(help="Base compute dtype: float16 or bfloat16")] = "float16",
+    dtype: Annotated[str, cyclopts.Parameter(help="Base compute dtype: bfloat16 or float16")] = "bfloat16",
 ) -> None:
     """Offline-quantize an S2V DiT checkpoint (e.g. Pro 21B -> 21 GiB int8 or 11.5 GiB ConvRot int4)."""
     import mlx.core as mx

@@ -563,11 +563,6 @@ dependencies = [
     { name = "transformers" },
 ]
 
-[package.optional-dependencies]
-mfa = [
-    { name = "mlx-mfa" },
-]
-
 [package.dev-dependencies]
 dev = [
     { name = "diffusers" },
@@ -584,7 +579,6 @@ requires-dist = [
     { name = "huggingface-hub", specifier = ">=0.30.0" },
     { name = "librosa", specifier = ">=0.10.2" },
     { name = "mlx", specifier = ">=0.25.0" },
-    { name = "mlx-mfa", marker = "extra == 'mfa'" },
     { name = "numpy", specifier = ">=1.26.0" },
     { name = "pillow", specifier = ">=11.0.0" },
     { name = "pydantic", specifier = ">=2.10.0" },
@@ -595,7 +589,6 @@ requires-dist = [
     { name = "tqdm", specifier = ">=4.67.0" },
     { name = "transformers", specifier = ">=4.51.0" },
 ]
-provides-extras = ["mfa"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -880,17 +873,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/e7/a3/d8420d6f61fb704fd14be453eb1993baa01310155783c128739db3d7acd7/mlx_metal-0.32.5-py3-none-macosx_26_0_arm64.whl", hash = "sha256:b63657c86bcdce634536717b2415464da7b944ef09134cb96e90b3dc8ad043eb", size = 80318564, upload-time = "2026-11-25T05:32:47.129Z" },
     { url = "https://files.pythonhosted.org/packages/dc/a6/e139699af937908de4d570f2ab26c04be6aa16091da814c346186514c694/mlx_metal-0.32.5-py3-none-macosx_27_0_arm64.whl", hash = "sha256:4dc95a2960b5431ceb8f6a1bd7621449c09b71c43a4b864c92dbbf7ec8e01570", size = 80312622, upload-time = "2026-11-25T05:32:53.048Z" },
 ]
-
-[[package]]
-name = "mlx-mfa"
-version = "2.62.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "mlx" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/f3/bf/d843bf56bda5610fcaa146de5280dde0c1ed6bac86c0debbdea622a2e90b/mlx_mfa-2.62.1.tar.gz", hash = "sha256:a584b4456a0c05c3f2988fada81f5fd90eb4a8f376244c2eb73fd257986eb27d", size = 1324674, upload-time = "2026-08-03T22:42:34.664Z" }
 
 [[package]]
 name = "mpmath"

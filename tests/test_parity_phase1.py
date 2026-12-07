@@ -244,3 +244,16 @@ def test_hunyuan_vae_encode_and_temporal_decode_parity():
     assert mlx_dec.shape == pt_dec.shape
     rel_dec = _rel_l2(np.array(mlx_dec), pt_dec)
     assert rel_dec < 1e-4, f"Hunyuan 3D VAE temporal-tiled decode rel L2 too high: {rel_dec}"
+
+    # 3. Verify memory-bounded streaming Conv3d + GroupNorm3D path matches PyTorch identically!
+    import kandinsky_s2v_mlx.models.vae_hunyuan as vae_mod
+
+    orig_thresh = vae_mod._VAE_STREAM_ELEM_THRESHOLD
+    try:
+        vae_mod._VAE_STREAM_ELEM_THRESHOLD = 1
+        mlx_dec_stream = mlx_vae.decode_temporal_tiled(mx.array(z_thwc), to_uint8_cpu=False)
+        mx.eval(mlx_dec_stream)
+    finally:
+        vae_mod._VAE_STREAM_ELEM_THRESHOLD = orig_thresh
+    rel_stream = _rel_l2(np.array(mlx_dec_stream), pt_dec)
+    assert rel_stream < 1e-4, f"Streaming Hunyuan 3D VAE decode rel L2 too high: {rel_stream}"

@@ -23,7 +23,7 @@ _SPLIT_ADALN_KERNEL_CACHE: dict[str, object] = {}
 
 def _get_split_adaln_kernel(dtype_str: str):
     if dtype_str not in _SPLIT_ADALN_KERNEL_CACHE:
-        metal_t = "half" if dtype_str == "float16" else ("bfloat16_t" if dtype_str == "bfloat16" else "float")
+        metal_t = "half" if dtype_str == "float16" else ("bfloat" if dtype_str == "bfloat16" else "float")
         source = f"""
         uint N = meta[0];
         uint D = meta[1];
@@ -102,7 +102,7 @@ _SPLIT_GATE_KERNEL_CACHE: dict[str, object] = {}
 
 def _get_split_gate_kernel(dtype_str: str):
     if dtype_str not in _SPLIT_GATE_KERNEL_CACHE:
-        metal_t = "half" if dtype_str == "float16" else ("bfloat16_t" if dtype_str == "bfloat16" else "float")
+        metal_t = "half" if dtype_str == "float16" else ("bfloat" if dtype_str == "bfloat16" else "float")
         source = f"""
         uint N = meta[0];
         uint D = meta[1];
@@ -134,7 +134,7 @@ _QKNORM_ROPE_KERNEL_CACHE: dict[tuple[str, int], object] = {}
 def _get_qknorm_rope_kernel(dtype_str: str, head_dim: int):
     key = (dtype_str, head_dim)
     if key not in _QKNORM_ROPE_KERNEL_CACHE:
-        metal_t = "half" if dtype_str == "float16" else ("bfloat16_t" if dtype_str == "bfloat16" else "float")
+        metal_t = "half" if dtype_str == "float16" else ("bfloat" if dtype_str == "bfloat16" else "float")
         half_d = head_dim // 2
         # One SIMD group (32 threads) processes ONE (token, head) vector!
         # Each lane handles D/32 pairs (1 pair for D=64, 2 pairs for D=128).
@@ -195,6 +195,8 @@ def _get_qknorm_rope_kernel(dtype_str: str, head_dim: int):
 def _dtype_str(dt: mx.Dtype) -> str | None:
     if dt == mx.float16:
         return "float16"
+    if dt == mx.bfloat16:
+        return "bfloat16"
     if dt == mx.float32:
         return "float32"
     return None

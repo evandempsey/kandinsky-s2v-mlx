@@ -659,16 +659,34 @@ def load_dit_mlx(
         else DiffusionTransformer3DS2VMLX(cfg)
     )
 
-    raw = mx.load(weights_path)
+    raw, meta = mx.load(weights_path, return_metadata=True)
+    is_prequant = bool(meta and meta.get("format") == "mlx_quantized")
+    if is_prequant:
+        from .quant import prepare_quantized_dit_for_load
+
+        prepare_quantized_dit_for_load(
+            model,
+            raw,
+            bits=int(meta["quant_bits"]),
+            group_size=int(meta.get("group_size", "64")),
+            convrot=meta.get("convrot", "false").lower() == "true",
+            rot_block_size=int(meta.get("rot_block_size", "256")),
+            dtype=dtype,
+        )
+
     weights: list[tuple[str, mx.array]] = []
     for k, v in raw.items():
+        # Never cast integer/packed quantized weight tensors (uint32)
+        if not mx.issubdtype(v.dtype, mx.floating):
+            weights.append((k, v))
+            continue
         # Preserve exact upstream fp32 carve-outs (time_embeddings and every norm)
         target = mx.float32 if any(p in k for p in FP32_KEY_PARTS) else dtype
         weights.append((k, v.astype(target) if v.dtype != target else v))
     del raw
 
     model.load_weights(weights, strict=True)
-    if quant_bits in (4, 8):
+    if not is_prequant and quant_bits in (4, 8):
         if convrot:
             from .quant import quantize_dit_convrot
 

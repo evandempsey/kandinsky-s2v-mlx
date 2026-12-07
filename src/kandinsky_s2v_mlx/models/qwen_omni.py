@@ -96,10 +96,10 @@ class QwenOmniAudioAttention(nn.Module):
         # Fast path when all chunks have identical length (e.g. exact multiples of 200 mel frames)
         if len(set(chunk_lens)) == 1:
             c = len(chunk_lens)
-            l = chunk_lens[0]
-            q_b = q.reshape(c, l, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
-            k_b = k.reshape(c, l, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
-            v_b = v.reshape(c, l, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
+            clen = chunk_lens[0]
+            q_b = q.reshape(c, clen, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
+            k_b = k.reshape(c, clen, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
+            v_b = v.reshape(c, clen, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
             out = mx.fast.scaled_dot_product_attention(q_b, k_b, v_b, scale=self.scale)
             out = out.transpose(0, 2, 1, 3).reshape(seq_len, d)
             return self.out_proj(out)
@@ -109,11 +109,11 @@ class QwenOmniAudioAttention(nn.Module):
         offset = 0
         if len(chunk_lens) > 1 and len(set(chunk_lens[:-1])) == 1:
             c = len(chunk_lens) - 1
-            l = chunk_lens[0]
-            n_pre = c * l
-            q_b = q[:n_pre].reshape(c, l, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
-            k_b = k[:n_pre].reshape(c, l, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
-            v_b = v[:n_pre].reshape(c, l, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
+            clen = chunk_lens[0]
+            n_pre = c * clen
+            q_b = q[:n_pre].reshape(c, clen, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
+            k_b = k[:n_pre].reshape(c, clen, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
+            v_b = v[:n_pre].reshape(c, clen, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
             o_pre = mx.fast.scaled_dot_product_attention(q_b, k_b, v_b, scale=self.scale)
             outs.append(o_pre.transpose(0, 2, 1, 3).reshape(n_pre, d))
             offset = n_pre
@@ -340,10 +340,7 @@ def load_audio_tower_mlx(root: Path, dtype: mx.Dtype = mx.float16) -> QwenOmniAu
     raw = load_safetensors_filtered(root, ("thinker.audio_tower.", "audio_tower."), dtype=dtype)
     weights: list[tuple[str, mx.array]] = []
     for k, v in raw.items():
-        if k.startswith("thinker.audio_tower."):
-            nk = k[len("thinker.audio_tower.") :]
-        else:
-            nk = k[len("audio_tower.") :]
+        nk = k[len("thinker.audio_tower.") :] if k.startswith("thinker.audio_tower.") else k[len("audio_tower.") :]
         if nk.endswith("audio_bos_eos_token.weight"):
             continue
         if nk in ("conv1.weight", "conv2.weight") and v.ndim == 3:

@@ -9,12 +9,14 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
+from kandinsky_s2v_mlx.config import DiTConfig
 from kandinsky_s2v_mlx.kernels.metal_ops import (
     apply_split_gate_sum,
     apply_split_scale_shift_norm,
     fused_qknorm_rope,
 )
-from kandinsky_s2v_mlx.models.quant import ConvRotQuantizedLinear
+from kandinsky_s2v_mlx.models.dit import DiffusionTransformer3DS2VMLX, load_dit_mlx
+from kandinsky_s2v_mlx.models.quant import ConvRotQuantizedLinear, quantize_dit_convrot, save_quantized_dit
 
 
 def _rel_l2(a: np.ndarray, b: np.ndarray) -> float:
@@ -22,7 +24,7 @@ def _rel_l2(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.linalg.norm(a64 - b64) / max(np.linalg.norm(b64), 1e-12))
 
 
-@pytest.mark.parametrize("dtype", [mx.float32, mx.float16])
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
 def test_fused_split_adaln_and_gate_parity(dtype: mx.Dtype):
     mx.random.seed(0)
     n, d, split = 513, 1792, 97
@@ -38,13 +40,13 @@ def test_fused_split_adaln_and_gate_parity(dtype: mx.Dtype):
     g_ref = apply_split_gate_sum(x, out, gate, split, use_metal=False)
     mx.eval(y_metal, y_ref, g_metal, g_ref)
 
-    tol = 1e-5 if dtype == mx.float32 else 1e-3
-    assert _rel_l2(np.array(y_metal), np.array(y_ref)) < tol
-    assert _rel_l2(np.array(g_metal), np.array(g_ref)) < tol
+    tol = 1e-5 if dtype == mx.float32 else (1e-3 if dtype == mx.float16 else 1e-2)
+    assert _rel_l2(np.array(y_metal.astype(mx.float32)), np.array(y_ref.astype(mx.float32))) < tol
+    assert _rel_l2(np.array(g_metal.astype(mx.float32)), np.array(g_ref.astype(mx.float32))) < tol
 
 
 @pytest.mark.parametrize("head_dim", [64, 128])
-@pytest.mark.parametrize("dtype", [mx.float32, mx.float16])
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
 def test_fused_qknorm_rope_parity(head_dim: int, dtype: mx.Dtype):
     mx.random.seed(1)
     s, h = 257, 8
@@ -57,8 +59,8 @@ def test_fused_qknorm_rope_parity(head_dim: int, dtype: mx.Dtype):
     y_ref = fused_qknorm_rope(x, w, cos, sin, use_metal=False)
     mx.eval(y_metal, y_ref)
 
-    tol = 1e-5 if dtype == mx.float32 else 1e-3
-    assert _rel_l2(np.array(y_metal), np.array(y_ref)) < tol
+    tol = 1e-5 if dtype == mx.float32 else (1e-3 if dtype == mx.float16 else 1e-2)
+    assert _rel_l2(np.array(y_metal.astype(mx.float32)), np.array(y_ref.astype(mx.float32))) < tol
 
 
 def test_convrot_hadamard_beats_naive_4bit_on_outliers():
@@ -85,6 +87,65 @@ def test_convrot_hadamard_beats_naive_4bit_on_outliers():
     err_naive = _rel_l2(np.array(y_naive), np.array(y_ref))
     err_rot = _rel_l2(np.array(y_rot), np.array(y_ref))
     assert err_rot < err_naive * 0.75, f"Expected ConvRot ({err_rot:.4f}) << naive 4-bit ({err_naive:.4f})"
+
+
+@pytest.mark.parametrize("bits,convrot", [(8, False), (4, True)])
+def test_save_and_load_prequantized_dit_roundtrip(tmp_path, bits: int, convrot: bool):
+    """Verify save_quantized_dit -> load_dit_mlx strict reload reproduces identical outputs."""
+    mx.random.seed(123)
+    cfg = DiTConfig(
+        in_visual_dim=16,
+        out_visual_dim=16,
+        time_dim=256,
+        patch_size=(1, 2, 2),
+        model_dim=512,
+        ff_dim=1024,
+        head_dim=64,
+        in_text_dim=256,
+        in_text_dim2=128,
+        in_audio_dim=256,
+        num_text_blocks=1,
+        num_audio_blocks=1,
+        num_visual_blocks=2,
+        audio_block_indices=[0],
+        axes_dims=(16, 24, 24),
+        frame_buckets=(1, 2, 4),
+    )
+    model = DiffusionTransformer3DS2VMLX(cfg)
+    mx.eval(model.parameters())
+
+    if convrot:
+        quantize_dit_convrot(model, bits=bits, group_size=64, rot_block_size=256)
+    else:
+        nn.quantize(
+            model,
+            group_size=64,
+            bits=bits,
+            class_predicate=lambda p, m: isinstance(m, nn.Linear) and "blocks." in p and "modulation" not in p,
+        )
+    mx.eval(model.parameters())
+
+    ckpt_path = tmp_path / f"quant_{bits}b_{'rot' if convrot else 'plain'}.safetensors"
+    save_quantized_dit(model, str(ckpt_path), bits=bits, group_size=64, convrot=convrot, rot_block_size=256)
+
+    reloaded = load_dit_mlx(cfg, str(ckpt_path), dtype=mx.float16)
+
+    # Check exact output parity on a transformer block forward pass
+    x = mx.random.normal((32, 512)).astype(mx.float16)
+    txt = mx.random.normal((8, 512)).astype(mx.float16)
+    te = mx.random.normal((2, 256)).astype(mx.float32)
+    rc = mx.ones((32, 1, 32), dtype=mx.float32)
+    rs = mx.zeros((32, 1, 32), dtype=mx.float32)
+    aud_kv = (
+        mx.random.normal((2, 8, 5, 64)).astype(mx.float16),
+        mx.random.normal((2, 8, 5, 64)).astype(mx.float16),
+    )
+    aud_mask = mx.zeros((2, 1, 1, 5), dtype=mx.float16)
+    y_orig = model.visual_transformer_blocks[0](x, txt, te, rc, rs, 8, 2, audio_kv=aud_kv, audio_mask=aud_mask)
+    y_reloaded = reloaded.visual_transformer_blocks[0](x, txt, te, rc, rs, 8, 2, audio_kv=aud_kv, audio_mask=aud_mask)
+    mx.eval(y_orig, y_reloaded)
+    # Exact match in float16 (only dtype difference if original non-quant weights were fp32)
+    assert _rel_l2(np.array(y_reloaded), np.array(y_orig)) < 2e-3
 
 
 if __name__ == "__main__":

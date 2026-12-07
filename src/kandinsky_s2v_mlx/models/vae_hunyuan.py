@@ -1,9 +1,9 @@
 """Pure-MLX HunyuanVideo 3D Causal VAE (AutoencoderKLHunyuanVideo).
 
-Optimizations tailored for Apple Silicon / M2 Max:
+Optimizations for Apple Silicon (M1–M5):
 - Native MLX channels-last ``(B, T, H, W, C)`` layout throughout (zero layout transposes).
-- 3-tap ``mx.conv2d`` decomposition for all ``(3, 3, 3)`` stride-1 causal convolutions:
-  bitwise identical to ``mx.conv3d`` and 1.45x faster with lower peak memory on M2 Max.
+- Sliding-window 3-tap ``mx.conv2d`` decomposition for ``(3, 3, 3)`` stride-1 causal convolutions:
+  exact mathematical match to ``mx.conv3d`` with faster execution and bounded workspace memory.
 - Exact streaming ``_temporal_tiled_decode`` (matches Diffusers default 5-latent / 3-stride
   overlap blending with ZERO spatial seams, streaming finalized frames directly to CPU uint8
   so peak GPU memory stays ~4-5 GiB instead of ~33 GiB!).
@@ -51,14 +51,43 @@ class HunyuanVAEConfig:
         )
 
 
+_VAE_STREAM_ELEM_THRESHOLD = 48_000_000
+
+
 def _group_norm_ndhwc(
     x: mx.array, weight: mx.array, bias: mx.array, num_groups: int, eps: float = 1e-6
 ) -> mx.array:
-    """Exact PyTorch-compatible GroupNorm over (T, H, W, C/G) in fp32."""
+    """Exact PyTorch-compatible GroupNorm over (T, H, W, C/G) in fp32 (memory-bounded for high-res 3D)."""
     orig_dtype = x.dtype
     b, t, h, w, c = x.shape
     g = num_groups
-    xg = x.astype(mx.float32).reshape(b, t * h * w, g, c // g)
+    cg = c // g
+    # For large 3D tensors (e.g. 17x512x768x128 = 855M elems), avoid materializing full fp32 copy!
+    if b * t * h * w * c > _VAE_STREAM_ELEM_THRESHOLD and t > 1:
+        mx.eval(x)
+        w32 = weight.astype(mx.float32)
+        b32 = bias.astype(mx.float32)
+        n_per_group = float(t * h * w * cg)
+        sum_g = mx.zeros((b, 1, g, 1), dtype=mx.float32)
+        sq_g = mx.zeros((b, 1, g, 1), dtype=mx.float32)
+        for ti in range(t):
+            xf = x[:, ti : ti + 1].astype(mx.float32).reshape(b, h * w, g, cg)
+            sum_g = sum_g + mx.sum(xf, axis=(1, 3), keepdims=True)
+            sq_g = sq_g + mx.sum(xf * xf, axis=(1, 3), keepdims=True)
+            mx.eval(sum_g, sq_g)
+        mean = sum_g / n_per_group
+        var = mx.maximum(sq_g / n_per_group - mean * mean, 0.0)
+        inv_std = mx.rsqrt(var + eps)
+        outs = []
+        for ti in range(t):
+            xf = x[:, ti : ti + 1].astype(mx.float32).reshape(b, h * w, g, cg)
+            xn = ((xf - mean) * inv_std).reshape(b, 1, h, w, c)
+            yf = (xn * w32 + b32).astype(orig_dtype)
+            mx.eval(yf)
+            outs.append(yf)
+        return mx.concatenate(outs, axis=1)
+
+    xg = x.astype(mx.float32).reshape(b, t * h * w, g, cg)
     mean = mx.mean(xg, axis=(1, 3), keepdims=True)
     var = mx.var(xg, axis=(1, 3), keepdims=True)
     xn = (xg - mean) * mx.rsqrt(var + eps)
@@ -98,8 +127,22 @@ class _Conv3dParam(nn.Module):
         self.bias = mx.zeros((out_channels,)) if bias else None
 
 
+def _pad_spatial_edge_2d(frame_bhwc: mx.array, pad_h: int, pad_w: int) -> mx.array:
+    """Fast edge (replicate) spatial pad on a single 4D ``(B, H, W, C)`` frame without 5D mx.pad bloat."""
+    x = frame_bhwc
+    if pad_h > 0:
+        top = mx.repeat(x[:, :1, :, :], pad_h, axis=1) if pad_h > 1 else x[:, :1, :, :]
+        bot = mx.repeat(x[:, -1:, :, :], pad_h, axis=1) if pad_h > 1 else x[:, -1:, :, :]
+        x = mx.concatenate([top, x, bot], axis=1)
+    if pad_w > 0:
+        left = mx.repeat(x[:, :, :1, :], pad_w, axis=2) if pad_w > 1 else x[:, :, :1, :]
+        right = mx.repeat(x[:, :, -1:, :], pad_w, axis=2) if pad_w > 1 else x[:, :, -1:, :]
+        x = mx.concatenate([left, x, right], axis=2)
+    return x
+
+
 class CausalConv3dMLX(nn.Module):
-    """Causal 3D convolution with replicate padding and 3-tap Conv2d fast path."""
+    """Causal 3D convolution with replicate padding and memory-bounded 3-tap Conv2d fast path."""
 
     def __init__(
         self,
@@ -126,18 +169,60 @@ class CausalConv3dMLX(nn.Module):
         # 1x1x1 pointwise fast path
         if kt == 1 and kh == 1 and kw == 1 and self.stride == (1, 1, 1):
             w2 = w[:, 0, 0, 0, :]  # (C_out, C_in)
+            if x.size > _VAE_STREAM_ELEM_THRESHOLD and x.shape[1] > 1:
+                mx.eval(x)
+                parts = []
+                for ti in range(x.shape[1]):
+                    yt = x[:, ti : ti + 1] @ w2.T
+                    if bias is not None:
+                        yt = yt + bias
+                    mx.eval(yt)
+                    parts.append(yt)
+                return mx.concatenate(parts, axis=1)
             out = x @ w2.T
             return out + bias if bias is not None else out
 
-        # Asymmetric temporal + symmetric spatial replicate padding (mode="edge")
         pad_t = kt - 1
         pad_h = kh // 2
         pad_w = kw // 2
-        if pad_t > 0 or pad_h > 0 or pad_w > 0:
-            x = mx.pad(x, [(0, 0), (pad_t, 0), (pad_h, pad_h), (pad_w, pad_w), (0, 0)], mode="edge")
 
-        # 3-tap Conv2d fast path for stride=(1,1,1) and kh=kw=3 (1.45x faster on M2 Max, exact)
+        # Sliding-window 3-tap Conv2d fast path for stride=(1,1,1), kt=3 (exact, 1.45x faster than conv3d)
         if self.stride == (1, 1, 1) and kt == 3:
+            b, t_out, h_in, w_in, cin = x.shape
+            cout = w.shape[0]
+            elems_per_frame = b * h_in * w_in * max(cin, cout)
+            if elems_per_frame * t_out > _VAE_STREAM_ELEM_THRESHOLD and t_out > 1:
+                # Evaluate input ONCE before streaming frames so upstream ops never re-run per frame;
+                # keep only a 3-frame padded sliding window live (< 0.5 GiB workspace vs 35+ GiB!).
+                mx.eval(x)
+                w0, w1, w2 = w[:, 0], w[:, 1], w[:, 2]
+                pf0 = _pad_spatial_edge_2d(x[:, 0], pad_h, pad_w)
+                mx.eval(pf0)
+                win0, win1, win2 = pf0, pf0, pf0
+                parts = []
+                for ti in range(t_out):
+                    if ti > 0:
+                        win0, win1 = win1, win2
+                        win2 = _pad_spatial_edge_2d(x[:, ti], pad_h, pad_w)
+                        mx.eval(win2)
+                    y_t = mx.conv2d(win0, w0, padding=0)
+                    mx.eval(y_t)
+                    y_t = y_t + mx.conv2d(win1, w1, padding=0)
+                    mx.eval(y_t)
+                    y_t = y_t + mx.conv2d(win2, w2, padding=0)
+                    if bias is not None:
+                        y_t = y_t + bias
+                    mx.eval(y_t)
+                    parts.append(y_t[:, None, :, :, :])
+                del win0, win1, win2, pf0
+                out = mx.concatenate(parts, axis=1)
+                mx.eval(out)
+                del parts
+                mx.clear_cache()
+                return out
+
+            if pad_t > 0 or pad_h > 0 or pad_w > 0:
+                x = mx.pad(x, [(0, 0), (pad_t, 0), (pad_h, pad_h), (pad_w, pad_w), (0, 0)], mode="edge")
             b, t_pad, hp, wp, cin = x.shape
             t_out = t_pad - 2
             x0 = x[:, 0:t_out].reshape(b * t_out, hp, wp, cin)
@@ -151,6 +236,8 @@ class CausalConv3dMLX(nn.Module):
             y = y.reshape(b, t_out, y.shape[1], y.shape[2], y.shape[3])
             return y + bias if bias is not None else y
 
+        if pad_t > 0 or pad_h > 0 or pad_w > 0:
+            x = mx.pad(x, [(0, 0), (pad_t, 0), (pad_h, pad_h), (pad_w, pad_w), (0, 0)], mode="edge")
         y = mx.conv3d(x, w, stride=self.stride, padding=(0, 0, 0))
         return y + bias if bias is not None else y
 
@@ -171,10 +258,15 @@ class ResnetBlockCausal3D(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         residual = x
         h = self.conv1(nn.silu(self.norm1(x)))
+        if h.size > 32_000_000:
+            mx.eval(h)
         h = self.conv2(nn.silu(self.norm2(h)))
         if self.conv_shortcut is not None:
             residual = self.conv_shortcut(residual)
-        return h + residual
+        out = h + residual
+        if out.size > 32_000_000:
+            mx.eval(out)
+        return out
 
 
 class CausalAttention3D(nn.Module):
@@ -291,6 +383,8 @@ class UpsampleCausal3D(nn.Module):
             x = mx.concatenate([first, rest], axis=1)
         else:
             x = first
+        if x.size > 32_000_000:
+            mx.eval(x)
         return self.conv(x)
 
 
@@ -340,9 +434,15 @@ class UpBlock3D(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         for r in self.resnets:
             x = r(x)
+            if x.size > 32_000_000:
+                mx.eval(x)
+                mx.clear_cache()
         if self.upsamplers is not None:
             for u in self.upsamplers:
                 x = u(x)
+                if x.size > 32_000_000:
+                    mx.eval(x)
+                    mx.clear_cache()
         return x
 
 
@@ -491,43 +591,49 @@ class AutoencoderKLHunyuanVideoMLX(nn.Module):
         chunks_out: list = []
         prev_tail: mx.array | None = None
         produced = 0
+        # Cap MLX's Metal allocator cache during high-res 3D VAE decode so dead multi-GB
+        # workspaces are returned to macOS immediately instead of causing swap pressure.
+        prev_cache_limit = mx.set_cache_limit(2 * 1024**3)
+        try:
+            for i in range(0, t_lat, tile_lat_stride):
+                tile = z[:, i : i + tile_lat_min + 1, :, :, :]
+                dec = self.decode_raw(tile)[0]  # (T_tile, H, W, 3)
+                if i > 0:
+                    dec = dec[1:]  # drop duplicated causal anchor frame (matches Diffusers line 1033)
 
-        for i in range(0, t_lat, tile_lat_stride):
-            tile = z[:, i : i + tile_lat_min + 1, :, :, :]
-            dec = self.decode_raw(tile)[0]  # (T_tile, H, W, 3)
-            if i > 0:
-                dec = dec[1:]  # drop duplicated causal anchor frame (matches Diffusers line 1033)
+                if prev_tail is not None:
+                    n_blend = min(prev_tail.shape[0], dec.shape[0], blend_frames)
+                    if n_blend > 0:
+                        w_b = (mx.arange(n_blend, dtype=mx.float32) / n_blend)[:, None, None, None]
+                        blended = (
+                            prev_tail[-n_blend:].astype(mx.float32) * (1.0 - w_b)
+                            + dec[:n_blend].astype(mx.float32) * w_b
+                        ).astype(dec.dtype)
+                        dec = mx.concatenate([blended, dec[n_blend:]], axis=0)
 
-            if prev_tail is not None:
-                n_blend = min(prev_tail.shape[0], dec.shape[0], blend_frames)
-                if n_blend > 0:
-                    w_b = (mx.arange(n_blend, dtype=mx.float32) / n_blend)[:, None, None, None]
-                    blended = (
-                        prev_tail[-n_blend:].astype(mx.float32) * (1.0 - w_b)
-                        + dec[:n_blend].astype(mx.float32) * w_b
-                    ).astype(dec.dtype)
-                    dec = mx.concatenate([blended, dec[n_blend:]], axis=0)
+                keep_len = tile_sample_stride_frames + 1 if i == 0 else tile_sample_stride_frames
+                keep_len = min(keep_len, dec.shape[0], num_sample_frames - produced)
 
-            keep_len = tile_sample_stride_frames + 1 if i == 0 else tile_sample_stride_frames
-            keep_len = min(keep_len, dec.shape[0], num_sample_frames - produced)
+                # Save tail BEFORE slicing for next tile's overlap blend
+                prev_tail = dec[-blend_frames:] if dec.shape[0] >= blend_frames else dec
+                emit = dec[:keep_len]
+                mx.eval(emit, prev_tail)
 
-            # Save tail BEFORE slicing for next tile's overlap blend
-            prev_tail = dec[-blend_frames:] if dec.shape[0] >= blend_frames else dec
-            emit = dec[:keep_len]
-            mx.eval(emit, prev_tail)
+                if to_uint8_cpu:
+                    u8 = ((mx.clip(emit.astype(mx.float32), -1.0, 1.0) + 1.0) * 127.5).astype(mx.uint8)
+                    mx.eval(u8)
+                    chunks_out.append(np.array(u8))
+                else:
+                    chunks_out.append(emit)
 
-            if to_uint8_cpu:
-                u8 = ((mx.clip(emit.astype(mx.float32), -1.0, 1.0) + 1.0) * 127.5).astype(mx.uint8)
-                mx.eval(u8)
-                chunks_out.append(np.array(u8))
-            else:
-                chunks_out.append(emit)
-
-            produced += keep_len
-            del dec, tile
+                produced += keep_len
+                del dec, tile
+                mx.clear_cache()
+                if produced >= num_sample_frames:
+                    break
+        finally:
+            mx.set_cache_limit(prev_cache_limit)
             mx.clear_cache()
-            if produced >= num_sample_frames:
-                break
 
         if to_uint8_cpu:
             return np.concatenate(chunks_out, axis=0)[:num_sample_frames]

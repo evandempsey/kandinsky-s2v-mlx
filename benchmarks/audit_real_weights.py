@@ -45,9 +45,10 @@ def main() -> None:
     wav_path = ex_dir / "kandinsky_s2v_speech.wav"
 
     res = select_best_resolution(img_path, cfg.generation.allowed_resolutions)
-    print(f"Selected resolution: {res}")
+    print(f"Selected resolution: {res}", flush=True)
 
-    print("\n[1/4] Loading & testing HunyuanVideo 3D VAE (fp16)...")
+    print("\n[1/4] Loading & testing HunyuanVideo 3D VAE (fp16)...", flush=True)
+    mx.reset_peak_memory()
     t0 = time.perf_counter()
     vae = AutoencoderKLHunyuanVideoMLX.from_pretrained(resolve_path(cfg.paths.vae), dtype=mx.float16)
     ref_img = preprocess_reference_image(img_path, res)
@@ -55,12 +56,15 @@ def main() -> None:
     mx.eval(ref)
     print(
         f"  VAE ref latent: {ref.shape}, finite={bool(mx.all(mx.isfinite(ref)).item())}, "
-        f"max|ref|={float(mx.abs(ref).max().item()):.3f} ({time.perf_counter()-t0:.2f}s)"
+        f"max|ref|={float(mx.abs(ref).max().item()):.3f} | "
+        f"peak={mx.get_peak_memory()/1e9:.2f} GB ({time.perf_counter()-t0:.2f}s)",
+        flush=True,
     )
     del vae
     mx.clear_cache()
 
-    print("\n[2/4] Loading & testing Qwen2.5-Omni (selective) + CLIP (fp16)...")
+    print("\n[2/4] Loading & testing Qwen2.5-Omni (selective) + CLIP (fp16)...", flush=True)
+    mx.reset_peak_memory()
     t0 = time.perf_counter()
     emb = S2VTextAudioEmbedderMLX(cfg.paths.qwen_omni, cfg.paths.clip, dtype=mx.float16, prompt_cache=True)
     text_emb, pooled = emb.encode_text(cfg.generation.prompt)
@@ -71,8 +75,9 @@ def main() -> None:
         f"  text={text_emb.shape} max={float(mx.abs(text_emb).max().item()):.2f} | "
         f"pooled={pooled.shape} max={float(mx.abs(pooled).max().item()):.2f} | "
         f"audio={aud_emb.shape} max={float(mx.abs(aud_emb).max().item()):.2f} "
-        f"finite={bool(mx.all(mx.isfinite(text_emb)).item() and mx.all(mx.isfinite(aud_emb)).item())} "
-        f"({time.perf_counter()-t0:.2f}s)"
+        f"finite={bool(mx.all(mx.isfinite(text_emb)).item() and mx.all(mx.isfinite(aud_emb)).item())} | "
+        f"peak={mx.get_peak_memory()/1e9:.2f} GB ({time.perf_counter()-t0:.2f}s)",
+        flush=True,
     )
     del emb
     mx.clear_cache()
@@ -107,7 +112,8 @@ def main() -> None:
     dit_path = resolve_path(cfg.paths.dit)
     t_in = mx.array([900.0], dtype=mx.float32)
 
-    print("\n[3/4] Running 1 real Lite Distilled step in bfloat16 (reference) vs float16 (fast)...")
+    print("\n[3/4] Benchmarking full 5.0s (32f, 512x768, N=55104) BF16 dense vs S2V-NABLA on REAL Lite Distilled...", flush=True)
+    mx.reset_peak_memory()
     dit_bf = load_dit_mlx(cfg.dit, dit_path, piflow_enabled=True, n_grid=cfg.piflow.n_grid, dtype=mx.bfloat16)
     br_bf = dit_bf.prepare_chunk_branch(**common_kw)
     t0 = time.perf_counter()
@@ -116,36 +122,26 @@ def main() -> None:
     dt_bf = time.perf_counter() - t0
     out_bf_np = np.array(out_bf.astype(mx.float32))
     print(
-        f"  bf16 dense: {dt_bf:.2f}s | finite={np.isfinite(out_bf_np).all()} | "
-        f"max|out|={np.abs(out_bf_np).max():.3f}"
-    )
-    del dit_bf, br_bf, out_bf
-    mx.clear_cache()
-
-    dit_fp = load_dit_mlx(cfg.dit, dit_path, piflow_enabled=True, n_grid=cfg.piflow.n_grid, dtype=mx.float16)
-    br_fp = dit_fp.prepare_chunk_branch(**common_kw)
-    t0 = time.perf_counter()
-    out_fp = dit_fp.forward_cached(latent, t_in, br_fp)
-    mx.eval(out_fp)
-    dt_fp = time.perf_counter() - t0
-    out_fp_np = np.array(out_fp.astype(mx.float32))
-    print(
-        f"  fp16 dense: {dt_fp:.2f}s ({dt_bf/dt_fp:.2f}x vs bf16) | "
-        f"finite={np.isfinite(out_fp_np).all()} | max|out|={np.abs(out_fp_np).max():.3f} | "
-        f"rel L2 vs bf16 = {_rel_l2(out_fp_np, out_bf_np):.4e}"
+        f"  bf16 dense (32f, N=55104): {dt_bf:.2f}s | finite={np.isfinite(out_bf_np).all()} | "
+        f"max|out|={np.abs(out_bf_np).max():.3f} | peak={mx.get_peak_memory()/1e9:.2f} GB",
+        flush=True,
     )
 
-    print("\n[4/4] Benchmarking S2V-NABLA block-sparse attention on REAL Lite Distilled step...")
+    print("\n[4/4] Comparing S2V-NABLA keep ratios (0.15, 0.20, 0.25) vs exact BF16 dense...", flush=True)
     for keep in (0.15, 0.20, 0.25):
-        sp_fn = make_s2v_nabla_attention(br_fp.num_clean_tokens, visual_keep_ratio=keep)
+        mx.reset_peak_memory()
+        sp_fn = make_s2v_nabla_attention(br_bf.num_clean_tokens, visual_keep_ratio=keep)
         t0 = time.perf_counter()
-        out_sp = dit_fp.forward_cached(latent, t_in, br_fp, sparse_attn_fn=sp_fn)
+        out_sp = dit_bf.forward_cached(latent, t_in, br_bf, sparse_attn_fn=sp_fn)
         mx.eval(out_sp)
         dt_sp = time.perf_counter() - t0
         out_sp_np = np.array(out_sp.astype(mx.float32))
         print(
-            f"  fp16 NABLA keep={keep:.2f}: {dt_sp:.2f}s ({dt_fp/dt_sp:.2f}x vs fp16 dense, "
-            f"{dt_bf/dt_sp:.2f}x vs bf16 dense) | rel L2 vs fp16 dense = {_rel_l2(out_sp_np, out_fp_np):.4e}"
+            f"  bf16 NABLA keep={keep:.2f}: {dt_sp:.2f}s ({dt_bf/dt_sp:.2f}x vs bf16 dense) | "
+            f"finite={np.isfinite(out_sp_np).all()} | max|out|={np.abs(out_sp_np).max():.3f} | "
+            f"rel L2 vs dense = {_rel_l2(out_sp_np, out_bf_np):.4e} | "
+            f"peak={mx.get_peak_memory()/1e9:.2f} GB",
+            flush=True,
         )
 
 

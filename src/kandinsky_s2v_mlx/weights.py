@@ -28,7 +28,10 @@ def resolve_path(reference: str) -> str:
     repo_id = f"{owner}/{name}"
     inside = "/".join(rest)
     if not inside:
-        return snapshot_download(repo_id, ignore_patterns=["*.msgpack", "*.h5", "*.ot"])
+        return snapshot_download(
+            repo_id,
+            ignore_patterns=["*.msgpack", "*.h5", "*.ot", "pytorch_model.bin"],
+        )
     if Path(inside).suffix:
         return hf_hub_download(repo_id, inside)
     return str(Path(snapshot_download(repo_id, allow_patterns=f"{inside}/*")) / inside)

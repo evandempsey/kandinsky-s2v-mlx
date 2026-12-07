@@ -66,7 +66,8 @@ class ConvRotQuantizedLinear(nn.Module):
         self.weight = weight
         self.scales = scales
         self.biases = biases
-        self.bias = bias
+        if bias is not None:
+            self.bias = bias
         self.group_size = group_size
         self.bits = bits
         self.rot_block_size = rot_block_size
@@ -110,7 +111,7 @@ class ConvRotQuantizedLinear(nn.Module):
             group_size=self.group_size,
             bits=self.bits,
         )
-        return out + self.bias if self.bias is not None else out
+        return out + self.bias if "bias" in self else out
 
 
 def quantize_dit_convrot(
@@ -153,6 +154,53 @@ def quantize_dit_convrot(
                         _walk(item, f"{full}.{idx}")
 
     _ = tree_map_with_path  # unused import guard
+    _walk(model)
+    return model
+
+
+def prepare_quantized_dit_for_load(
+    model: nn.Module,
+    raw_weights: dict[str, mx.array],
+    *,
+    bits: int,
+    group_size: int = 64,
+    convrot: bool = False,
+    rot_block_size: int = 256,
+    dtype: mx.Dtype = mx.float16,
+) -> nn.Module:
+    """Replace Linear modules whose quantized weights exist in ``raw_weights`` prior to ``load_weights``."""
+
+    def _walk(mod: nn.Module, prefix: str = ""):
+        for k, v in list(mod.items()):
+            full = f"{prefix}.{k}" if prefix else k
+            if isinstance(v, nn.Linear) and f"{full}.scales" in raw_weights:
+                out_d, in_d = v.weight.shape
+                has_bias = f"{full}.bias" in raw_weights
+                if convrot and in_d % rot_block_size == 0 and in_d % group_size == 0:
+                    mod[k] = ConvRotQuantizedLinear(
+                        raw_weights[f"{full}.weight"],
+                        raw_weights[f"{full}.scales"].astype(dtype),
+                        raw_weights[f"{full}.biases"].astype(dtype),
+                        bias=raw_weights[f"{full}.bias"].astype(dtype) if has_bias else None,
+                        group_size=group_size,
+                        bits=bits,
+                        rot_block_size=rot_block_size,
+                    )
+                else:
+                    mod[k] = nn.QuantizedLinear(
+                        in_d,
+                        out_d,
+                        bias=has_bias,
+                        group_size=group_size,
+                        bits=bits,
+                    )
+            elif isinstance(v, nn.Module):
+                _walk(v, full)
+            elif isinstance(v, list):
+                for idx, item in enumerate(v):
+                    if isinstance(item, nn.Module):
+                        _walk(item, f"{full}.{idx}")
+
     _walk(model)
     return model
 

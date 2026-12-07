@@ -164,6 +164,7 @@ def _build_block_sparse_kernel(head_dim: int, bq: int, bk: int, shared_kv: bool)
 
     for (int bi = 0; bi < num_active; ++bi) {{
         uint k_base = (uint)kb_ptr[bi] * BK;
+        if (k_base >= N) continue;
         bool full_k_block = (k_base + BK) <= N;
 
         {load_k}
@@ -268,7 +269,12 @@ def block_sparse_flash_attention(
     block_indices: mx.array,
     block_counts: mx.array,
 ) -> mx.array:
-    """Execute portable Apple Silicon Metal block-sparse FlashAttention on ``(H, N, D)``."""
+    """Execute portable Apple Silicon Metal block-sparse FlashAttention on ``(H, N, D)``.
+
+    Automatically slices along the contiguous head dimension when total block-pair work
+    is large so every Metal command buffer stays short (~150-250 ms) and watchdog-safe
+    across all Apple Silicon Macs (M1 Base through M5 Ultra).
+    """
     h, n, d = q_hnd.shape
     orig_dtype = q_hnd.dtype
     kernel, bq, _ = _get_block_sparse_kernel(d)
@@ -276,21 +282,40 @@ def block_sparse_flash_attention(
     max_kb = block_indices.shape[2]
     nthreads = (bq // 8) * 32
 
-    meta = mx.array([n, h, max_kb, nq_blocks], dtype=mx.uint32)
-    (out,) = kernel(
-        inputs=[
-            q_hnd.astype(mx.float16),
-            k_hnd.astype(mx.float16),
-            v_hnd.astype(mx.float16),
-            block_indices.astype(mx.int32),
-            block_counts.astype(mx.int32),
-            meta,
-        ],
-        grid=(nq_blocks * nthreads, h, 1),
-        threadgroup=(nthreads, 1, 1),
-        output_shapes=[(h, n, d)],
-        output_dtypes=[mx.float16],
-    )
+    q16 = q_hnd.astype(mx.float16) if orig_dtype != mx.float16 else q_hnd
+    k16 = k_hnd.astype(mx.float16) if k_hnd.dtype != mx.float16 else k_hnd
+    v16 = v_hnd.astype(mx.float16) if v_hnd.dtype != mx.float16 else v_hnd
+    bi32 = block_indices.astype(mx.int32) if block_indices.dtype != mx.int32 else block_indices
+    bc32 = block_counts.astype(mx.int32) if block_counts.dtype != mx.int32 else block_counts
+
+    work = h * nq_blocks * max_kb
+    if work > 1_500_000 and h > 4:
+        h_chunk = max(1, min(h, 1_500_000 // max(1, nq_blocks * max_kb)))
+        mx.eval(q16, k16, v16, bi32, bc32)
+        parts = []
+        for h0 in range(0, h, h_chunk):
+            h1 = min(h0 + h_chunk, h)
+            hc = h1 - h0
+            meta = mx.array([n, hc, max_kb, nq_blocks], dtype=mx.uint32)
+            (o_part,) = kernel(
+                inputs=[q16[h0:h1], k16[h0:h1], v16[h0:h1], bi32[h0:h1], bc32[h0:h1], meta],
+                grid=(nq_blocks * nthreads, hc, 1),
+                threadgroup=(nthreads, 1, 1),
+                output_shapes=[(hc, n, d)],
+                output_dtypes=[mx.float16],
+            )
+            mx.eval(o_part)
+            parts.append(o_part)
+        out = mx.concatenate(parts, axis=0)
+    else:
+        meta = mx.array([n, h, max_kb, nq_blocks], dtype=mx.uint32)
+        (out,) = kernel(
+            inputs=[q16, k16, v16, bi32, bc32, meta],
+            grid=(nq_blocks * nthreads, h, 1),
+            threadgroup=(nthreads, 1, 1),
+            output_shapes=[(h, n, d)],
+            output_dtypes=[mx.float16],
+        )
     return out.astype(orig_dtype) if orig_dtype != mx.float16 else out
 
 
@@ -322,9 +347,9 @@ def build_s2v_nabla_indices(
     q_p = mx.pad(q_hnd, [(0, 0), (0, pad_len), (0, 0)]) if pad_len else q_hnd
     k_p = mx.pad(k_hnd, [(0, 0), (0, pad_len), (0, 0)]) if pad_len else k_hnd
 
-    q_pool = q_p.reshape(h, n_coarse, coarse_block, d).mean(axis=2)
-    k_pool = k_p.reshape(h, n_coarse, coarse_block, d).mean(axis=2)
-    scores = (q_pool @ k_pool.transpose(0, 2, 1)) * (d**-0.5)
+    q_pool = q_p.reshape(h, n_coarse, coarse_block, d).mean(axis=2).astype(mx.float16)
+    k_pool = k_p.reshape(h, n_coarse, coarse_block, d).mean(axis=2).astype(mx.float16)
+    scores = (q_pool @ k_pool.transpose(0, 2, 1)).astype(mx.float32) * (d**-0.5)
 
     num_clean_coarse = math.ceil(num_clean_tokens / coarse_block)
     num_vis_coarse = max(0, n_coarse - num_clean_coarse)
@@ -351,13 +376,11 @@ def build_s2v_nabla_indices(
             mx.arange(n_coarse, dtype=mx.int32)[None, None, :], (h, n_coarse, n_coarse)
         )
 
-    nk_blocks = (n + bk - 1) // bk
     if k_sub == 1:
         fine_k = coarse_sel
     else:
         sub_offsets = mx.arange(k_sub, dtype=mx.int32)[None, None, None, :]
         fine_k = (coarse_sel[:, :, :, None] * k_sub + sub_offsets).reshape(h, n_coarse, -1)
-        fine_k = mx.minimum(fine_k, nk_blocks - 1)
 
     nq_blocks = (n + bq - 1) // bq
     fine_indices = fine_k if q_sub == 1 else mx.repeat(fine_k, q_sub, axis=1)[:, :nq_blocks, :]
@@ -375,9 +398,12 @@ def make_s2v_nabla_attention(
     """Return a callable ``(q, k, v) -> out`` for S2V-NABLA block-sparse self-attention."""
 
     def _attn(q: mx.array, k: mx.array, v: mx.array) -> mx.array:
-        q_hnd = q.transpose(1, 0, 2)
-        k_hnd = k.transpose(1, 0, 2)
-        v_hnd = v.transpose(1, 0, 2)
+        q_hnd = mx.contiguous(q.transpose(1, 0, 2))
+        k_hnd = mx.contiguous(k.transpose(1, 0, 2))
+        v_hnd = mx.contiguous(v.transpose(1, 0, 2))
+        if q.shape[0] > 24000:
+            # Split QKV/RoPE projections from selector + sparse attention for macOS watchdog safety
+            mx.eval(q_hnd, k_hnd, v_hnd)
         b_idx, b_cnt = build_s2v_nabla_indices(
             q_hnd,
             k_hnd,
@@ -386,10 +412,25 @@ def make_s2v_nabla_attention(
             coarse_block=coarse_block,
             local_window_blocks=local_window_blocks,
         )
+        if q.shape[0] > 24000:
+            mx.eval(b_idx, b_cnt)
         out_hnd = block_sparse_flash_attention(q_hnd, k_hnd, v_hnd, b_idx, b_cnt)
         return out_hnd.transpose(1, 0, 2)
 
     return _attn
+
+
+_IS_LEGACY_BF16_GPU: bool | None = None
+
+
+def _is_legacy_bf16_gpu() -> bool:
+    """True on M1/M2 (g13/g14) GPUs without native hardware bfloat16 simdgroup_matrix units."""
+    global _IS_LEGACY_BF16_GPU
+    if _IS_LEGACY_BF16_GPU is None:
+        info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+        arch = str(info.get("architecture", "")).lower()
+        _IS_LEGACY_BF16_GPU = any(tag in arch for tag in ("g13", "g14"))
+    return _IS_LEGACY_BF16_GPU
 
 
 def dense_attention(
@@ -400,7 +441,9 @@ def dense_attention(
     q_chunk_size: int = 0,
 ) -> mx.array:
     """Dense multi-head SDPA on ``(S, H, D)`` tensors with watchdog-safe Q-chunking."""
+    orig_dtype = q.dtype
     s_q, _, d = q.shape
+    s_k = k.shape[0]
     scale = d**-0.5
 
     q_bh = q.transpose(1, 0, 2)[None]
@@ -408,10 +451,24 @@ def dense_attention(
     v_bh = v.transpose(1, 0, 2)[None]
 
     eff_chunk = q_chunk_size
-    if eff_chunk <= 0 and s_q > 40000 and k.shape[0] > 40000:
-        eff_chunk = 14000
+    if eff_chunk <= 0 and s_q * s_k > 256_000_000:
+        eff_chunk = 4096
+
+    # On M1/M2 (g13/g14), software-emulated bfloat16 long-sequence SDPA can trip macOS's
+    # GPU interactivity watchdog; Q/K/V are post-RMSNorm/LayerNorm (max << 65504), so
+    # running the SDPA kernel in native fp16 MMA and casting back preserves full precision.
+    use_fp16_sdpa = orig_dtype == mx.bfloat16 and s_q * s_k > 256_000_000 and _is_legacy_bf16_gpu()
+    if use_fp16_sdpa:
+        q_bh = q_bh.astype(mx.float16)
+        k_bh = k_bh.astype(mx.float16)
+        v_bh = v_bh.astype(mx.float16)
 
     if eff_chunk > 0 and s_q > eff_chunk:
+        # Materialize contiguous (1, H, S, D) buffers once so K/V are never re-copied per Q-chunk
+        q_bh = mx.contiguous(q_bh)
+        k_bh = mx.contiguous(k_bh)
+        v_bh = mx.contiguous(v_bh)
+        mx.eval(q_bh, k_bh, v_bh)
         parts = []
         for start in range(0, s_q, eff_chunk):
             end = min(start + eff_chunk, s_q)
@@ -424,7 +481,8 @@ def dense_attention(
     else:
         out = mx.fast.scaled_dot_product_attention(q_bh, k_bh, v_bh, scale=scale)
 
-    return out[0].transpose(1, 0, 2)
+    out = out[0].transpose(1, 0, 2)
+    return out.astype(orig_dtype) if use_fp16_sdpa else out
 
 
 def frame_aligned_audio_attention(

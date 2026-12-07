@@ -47,11 +47,9 @@ logger = logging.getLogger(__name__)
 
 def _mlx_dtype(name: str) -> mx.Dtype:
     if name == "auto":
-        # M1/M2 (g13/g14) lack native GPU bf16 ALUs -> float16; M3+ (g15+) support native bf16
-        info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
-        arch = str(info.get("architecture", "")).lower()
-        if any(tag in arch for tag in ("g13", "g14")):
-            return mx.float16
+        # Kandinsky-S2V residual stream peaks at ~82,432 in mid blocks (> fp16 max 65,504),
+        # so bfloat16 is required for DiT numerical stability across all Apple Silicon Macs.
+        # (Post-norm Q/K/V inside self-attention still use fast fp16 MMA where beneficial.)
         return mx.bfloat16
     if name == "float16":
         return mx.float16
@@ -102,6 +100,7 @@ class KandinskyS2VPipelineMLX:
         thinker_quant_bits: int | None = None,
         magcache: bool | None = None,
         resolution_override: tuple[int, int] | None = None,
+        dit_path_override: str | Path | None = None,
     ) -> S2VOutput:
         t_total_start = time.perf_counter()
         timings: dict[str, float] = {}
@@ -197,7 +196,7 @@ class KandinskyS2VPipelineMLX:
 
         # ---- Stage 3: Load S2V DiT ----
         t0 = time.perf_counter()
-        dit_path = resolve_path(self.cfg.paths.dit)
+        dit_path = str(dit_path_override) if dit_path_override is not None else resolve_path(self.cfg.paths.dit)
         dit: DiffusionTransformer3DS2VMLX | None = load_dit_mlx(
             dit_cfg,
             dit_path,
@@ -344,8 +343,8 @@ class KandinskyS2VPipelineMLX:
                 vae = AutoencoderKLHunyuanVideoMLX.from_pretrained(vae_path, dtype=mx.float16)
             frames_u8 = vae.decode_temporal_tiled(
                 latent,
-                tile_sample_min_frames=16,
-                tile_sample_stride_frames=12,
+                tile_sample_min_frames=mlx_cfg.vae_tile_latent_frames * TEMPORAL_COMPRESSION_RATIO,
+                tile_sample_stride_frames=mlx_cfg.vae_tile_latent_stride * TEMPORAL_COMPRESSION_RATIO,
                 to_uint8_cpu=True,
             )
             assert isinstance(frames_u8, np.ndarray)

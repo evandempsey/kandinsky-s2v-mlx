@@ -113,8 +113,8 @@ class MLXConfig(_Cfg):
     q_chunk_size: int = 0  # 0 = auto (enabled for Pro / HD watchdog safety)
     use_metal_kernels: bool = True
     vae_temporal_tiling: bool = True
-    vae_tile_latent_frames: int = 8
-    vae_tile_latent_stride: int = 6
+    vae_tile_latent_frames: int = 4
+    vae_tile_latent_stride: int = 3
     vae_spatial_tiling: bool = False
     prompt_cache: bool = True
     thinker_quant_bits: Literal[0, 4, 8] = 0

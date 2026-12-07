@@ -26,11 +26,6 @@ dependencies = [
     "transformers>=4.51.0",
 ]
 
-[project.optional-dependencies]
-mfa = [
-    "mlx-mfa",
-]
-
 [dependency-groups]
 dev = [
     "diffusers>=0.33.0",
