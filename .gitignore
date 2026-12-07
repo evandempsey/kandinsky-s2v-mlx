@@ -12,10 +12,10 @@ build/
 .ruff_cache/
 
 # Reference upstream checkout & local weights/caches
-reference/
-weights/
-models/
-outputs/
+/reference/
+/weights/
+/models/
+/outputs/
 *.safetensors
 *.bin
 *.pt
